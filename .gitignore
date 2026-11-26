@@ -1,0 +1,9 @@
+# 临时文件与调试符号
+*.tmp
+*.tmp.*
+*.pdb
+*.new.exe
+*.bak
+target/
+.DS_Store
+Thumbs.db

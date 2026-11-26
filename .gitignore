@@ -4,6 +4,7 @@
 *.pdb
 *.new.exe
 *.bak
+/agy-statusline
 target/
 .DS_Store
 Thumbs.db

@@ -7,7 +7,7 @@ BIN="$DIR/agy-statusline"
 SETTINGS="$HOME/.gemini/antigravity-cli/settings.json"
 
 echo "Compiling $SRC ..."
-rustc --edition 2021 -O -C strip=symbols "$SRC" -o "$BIN"
+rustc --edition 2021 -O -C debuginfo=0 -C strip=symbols "$SRC" -o "$BIN"
 chmod +x "$BIN"
 echo "Built: $BIN"
 
@@ -20,7 +20,8 @@ python3 - "$SETTINGS" "$BIN" <<'PY'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 bin_path = sys.argv[2]
-cfg = json.loads(p.read_text(encoding="utf-8")) if p.exists() and p.read_text(encoding="utf-8").strip() else {}
+raw = p.read_text(encoding="utf-8") if p.exists() else ""
+cfg = json.loads(raw) if raw.strip() else {}
 cfg["statusLine"] = {
     "type": "command",
     "command": bin_path,

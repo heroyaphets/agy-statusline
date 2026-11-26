@@ -28,7 +28,7 @@
 
 ## 文件说明
 
-- `agy_statusline.rs`：完整零依赖 Rust 源码（跨平台支持 Windows / macOS / Linux）
+- `agy_statusline.rs` + `src/`：零依赖模块化 Rust 源码（`json` / `ansi` / `route` / `speed` / `render` / `tests`，跨平台支持 Windows / macOS / Linux）
 - `agy-statusline.exe`：Windows x64 预编译可执行文件（另一台 Windows 电脑无需安装 Rust 即可直接使用）
 - `build.ps1`：Windows 本地重编译脚本（修改源码后运行）
 - `install.ps1`：Windows 一键安装脚本（自动备份并合并写入 `~/.gemini/antigravity-cli/settings.json`）

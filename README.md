@@ -8,8 +8,8 @@
 
 登录直连模式：
 ```text
-╭─ ● 直连·Pro  │  ◈ Gemini 4 Neon (XHigh)  │  ⚡ 86.2 tok/s  │  ✦ 生成
-╰─ 上下文 █████▓░░░░░░░░░░ 36.8% (386K/1.0M)  │  ↑ 142K  ↓ 18.1K  ↺ 98.14%缓存  │  $0.42
+╭─ ● 直连·Ultra  │  ◈ Gemini 4 Neon (XHigh)  │  ⚡ 86.2 tok/s  │  ✦ 生成
+╰─ 上下文 █████▓░░░░░░░░░░ 36.8% (386K/1.0M)  │  ↑ 142K  ↓ 18.1K  ↺ 98.14%缓存  │  5h 98.34%  周 99.10%
 ```
 
 走网关模式：
@@ -21,14 +21,15 @@
 ## 核心特性
 
 - **全链路自动识别**：自动识别 Google OAuth 登录直连、`AGY_LLM_GATEWAY_URL`、`settings.json` 中的 `gateway`、`GOOGLE_GEMINI_BASE_URL` / `GOOGLE_VERTEX_BASE_URL`、`GEMINI_API_KEY` 等接入方式，并自动展示网关域名或订阅等级。
+- **直连专属配额监控**：登录直连模式下按当前活跃模型组自动匹配展示 **5 小时剩余额度（`5h xx%`）与周限剩余额度（`周 xx%`）**（`≤20%` 红色告警并附带刷新倒计时）；网关与 API Key 模式自动隐藏。
 - **实时 Token 速度（tok/s）**：基于会话隔离的轻量本地时间窗追踪输出增速，生成时琥珀金高亮、等待首字时显示思考计时、空闲时柔灰定格上次速率。
 - **动态色阶上下文进度条**：`<50%` 翠绿 → `50%~75%` 琥珀黄 → `75%~90%` 亮橙 → `≥90%` 警示红；网关未上报上下文上限时自动按主流模型表与 `transcript.jsonl` 兜底推断。
 - **Token 消耗与精确缓存命中率**：显示累计输入 `↑`、累计输出 `↓` 与当轮服务端 Prompt Cache 命中率（保留小数点后 2 位 `↺ xx.xx%缓存`）。
-- **零依赖、极速启动**：纯 Rust 标准库编写，单文件 exe ~335 KB，执行仅 ~20ms；全字段防御解析，永不崩溃、不触发 `agy` 熔断；根据 `terminal_width` 自适应折叠，窄屏不折行。
+- **零依赖、极速启动**：纯 Rust 标准库编写，单文件 exe ~365 KB，执行仅 ~20ms；全字段防御解析，永不崩溃、不触发 `agy` 熔断；根据 `terminal_width` 自适应折叠，窄屏不折行。
 
 ## 文件说明
 
-- `agy_statusline.rs` + `src/`：零依赖模块化 Rust 源码（`json` / `ansi` / `route` / `speed` / `render` / `tests`，跨平台支持 Windows / macOS / Linux）
+- `agy_statusline.rs` + `src/`：零依赖模块化 Rust 源码（`json` / `ansi` / `route` / `speed` / `quota` / `render` / `tests`，跨平台支持 Windows / macOS / Linux）
 - `agy-statusline.exe`：Windows x64 预编译可执行文件（另一台 Windows 电脑无需安装 Rust 即可直接使用）
 - `build.ps1`：Windows 本地重编译脚本（修改源码后运行）
 - `install.ps1`：Windows 一键安装脚本（自动备份并合并写入 `~/.gemini/antigravity-cli/settings.json`）

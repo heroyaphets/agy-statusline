@@ -2,6 +2,7 @@
 
 use crate::ansi::{format_context_pair, visible_width};
 use crate::json::parse_json;
+use crate::quota::extract_quota;
 use crate::render::{render_dashboard, render_state_badge, DashboardInput};
 use crate::route::{detect_route_with_env, RouteEnv, RouteMode};
 use crate::speed::{parse_rfc3339_ms, update_speed_in_memory, SessionMetrics, SpeedDisplay};
@@ -126,6 +127,7 @@ fn context_pair_and_line_widths_never_overflow() {
             total_in: 1_250_000,
             total_out: 185_000,
             cache_hit_pct: Some(98.14),
+            quota: None,
             cost_usd: Some(12.34),
             term_width: width,
         });
@@ -138,5 +140,87 @@ fn context_pair_and_line_widths_never_overflow() {
                 line
             );
         }
+    }
+}
+
+#[test]
+fn quota_matches_active_model_group_and_hides_in_gateway_mode() {
+    let payload = parse_json(
+        r#"{
+            "quota": {
+                "gemini-5h": { "remaining_fraction": 0.9834, "reset_in_seconds": 16680 },
+                "gemini-weekly": { "remaining_fraction": 0.9910, "reset_in_seconds": 601200 },
+                "3p-5h": { "remaining_fraction": 0.15, "reset_in_seconds": 8100 },
+                "3p-weekly": { "remaining_fraction": 0.42, "reset_time": "2026-12-08T08:43:09Z" }
+            }
+        }"#,
+    );
+    let now = parse_rfc3339_ms("2026-12-01T09:03:00Z").unwrap();
+
+    // 1. Gemini 模型应精确命中 gemini-5h (98%) 与 gemini-weekly (99%)
+    let q_gem = extract_quota(payload.as_ref(), "Gemini 4 Neon (XHigh)", now).unwrap();
+    assert_eq!(q_gem.five_hour.as_ref().unwrap().remaining_pct.round() as u32, 98);
+    assert_eq!(q_gem.weekly.as_ref().unwrap().remaining_pct.round() as u32, 99);
+
+    // 2. Claude/GPT 模型应精确切换到 3p-5h (15%) 与 3p-weekly (42%)
+    let q_3p = extract_quota(payload.as_ref(), "Claude Opus 5.5", now).unwrap();
+    assert_eq!(q_3p.five_hour.as_ref().unwrap().remaining_pct.round() as u32, 15);
+    assert_eq!(q_3p.weekly.as_ref().unwrap().remaining_pct.round() as u32, 42);
+
+    // 3. 直连模式展示 5h 与周剩余额度（含低额度倒计时），且各宽度下均不溢出
+    for width in [50usize, 68, 82, 96, 118] {
+        let out_direct = render_dashboard(&DashboardInput {
+            route: &RouteMode::Direct("Pro".into()),
+            model_name: "Claude Opus 5.5",
+            effort: "high",
+            agent_state: "idle",
+            tool_confirm_pending: false,
+            speed: &SpeedDisplay::Cached(72.5),
+            used_tokens: 78_000,
+            window_size: 200_000,
+            used_pct: Some(39.0),
+            total_in: 142_000,
+            total_out: 18_400,
+            cache_hit_pct: Some(89.09),
+            quota: Some(&q_3p),
+            cost_usd: None,
+            term_width: width,
+        });
+        for line in out_direct.lines() {
+            assert!(visible_width(line) <= width, "direct width={} overflowed: {}", width, line);
+        }
+        if width >= 82 {
+            assert!(out_direct.contains("5h") && out_direct.contains("15.00%"), "missing 2-dec 5h quota at width={}: {}", width, out_direct);
+            assert!(out_direct.contains("周") && out_direct.contains("42.00%"), "missing 2-dec weekly quota at width={}: {}", width, out_direct);
+        } else if width >= 68 {
+            assert!(out_direct.contains("5h") && out_direct.contains("15"), "missing 5h quota at width={}", width);
+            assert!(out_direct.contains("周") && out_direct.contains("42"), "missing weekly quota at width={}", width);
+        }
+        if width >= 96 {
+            assert!(out_direct.contains("2h15m"), "low quota should show reset countdown at wide width");
+        }
+    }
+
+    // 4. 网关模式与 API Key 模式即使传入了 quota 数据也绝不显示
+    for route in [RouteMode::Gateway("sub2.phets.online".into()), RouteMode::ApiKey("Gemini API".into())] {
+        let out_gw = render_dashboard(&DashboardInput {
+            route: &route,
+            model_name: "gemini-4-neon-xhigh",
+            effort: "xhigh",
+            agent_state: "idle",
+            tool_confirm_pending: false,
+            speed: &SpeedDisplay::Cached(85.0),
+            used_tokens: 386_000,
+            window_size: 1_048_576,
+            used_pct: Some(36.8),
+            total_in: 142_000,
+            total_out: 18_400,
+            cache_hit_pct: Some(89.09),
+            quota: Some(&q_gem),
+            cost_usd: Some(0.42),
+            term_width: 120,
+        });
+        assert!(!out_gw.contains("5h"), "gateway/api must not show 5h quota: {}", out_gw);
+        assert!(!out_gw.contains("周"), "gateway/api must not show weekly quota: {}", out_gw);
     }
 }

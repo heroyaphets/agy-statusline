@@ -5,6 +5,7 @@ use crate::ansi::{
     c_orange, c_purple, c_purple_soft, c_red, c_teal, c_text, c_white, format_context_pair,
     format_tokens, render_progress_bar, truncate_str, visible_width, BOLD, RESET,
 };
+use crate::quota::{format_reset_compact, QuotaBucket, QuotaSummary};
 use crate::route::RouteMode;
 use crate::speed::SpeedDisplay;
 
@@ -21,6 +22,7 @@ pub struct DashboardInput<'a> {
     pub total_in: u64,
     pub total_out: u64,
     pub cache_hit_pct: Option<f64>,
+    pub quota: Option<&'a QuotaSummary>,
     pub cost_usd: Option<f64>,
     pub term_width: usize,
 }
@@ -118,11 +120,73 @@ pub fn format_effort_tag(model_name: &str, effort: &str) -> String {
     format!(" {}· {}{}", c_dim(), pretty, RESET)
 }
 
+fn quota_color(pct: f64) -> String {
+    if pct <= 20.0 {
+        c_red()
+    } else if pct <= 50.0 {
+        c_amber()
+    } else {
+        c_green()
+    }
+}
+
+fn format_quota_item(label: &str, bucket: &QuotaBucket, tight: bool, show_low_reset: bool) -> String {
+    let pct = bucket.remaining_pct.clamp(0.0, 100.0);
+    let pct_str = if tight {
+        format!("{:.0}%", pct)
+    } else {
+        format!("{:.2}%", pct)
+    };
+    let color = quota_color(pct);
+    let space = if tight { "" } else { " " };
+    let reset_hint = if show_low_reset && pct <= 20.0 {
+        bucket
+            .reset_in_secs
+            .map(|s| format!("{}({}){}", c_dim(), format_reset_compact(s), RESET))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "{}{}{}{}{}{}{}{}",
+        c_muted(),
+        label,
+        RESET,
+        space,
+        color,
+        pct_str,
+        RESET,
+        reset_hint
+    )
+}
+
+fn render_direct_quota(d: &DashboardInput<'_>, level: u8) -> Option<String> {
+    // 严格约束：仅直连模式展示 5 小时与周限剩余额度，网关 / API Key 模式永不显示
+    if !matches!(d.route, RouteMode::Direct(_)) {
+        return None;
+    }
+    let q = d.quota?;
+    if q.is_empty() {
+        return None;
+    }
+    let tight = level >= 3;
+    let show_low_reset = level <= 2;
+    let joiner = if level == 0 { "  " } else { " " };
+    let mut parts = Vec::with_capacity(2);
+    if let Some(ref b5) = q.five_hour {
+        parts.push(format_quota_item("5h", b5, tight, show_low_reset));
+    }
+    if let Some(ref bw) = q.weekly {
+        parts.push(format_quota_item("周", bw, tight, show_low_reset));
+    }
+    (!parts.is_empty()).then(|| parts.join(joiner))
+}
+
 fn build_line2(d: &DashboardInput<'_>, level: u8) -> String {
-    // level: 0 = 宽屏完整, 1 = 紧凑, 2 = 极简窄屏
-    let ultra_compact = level >= 2;
-    let compact = level >= 1;
-    let sep = if ultra_compact {
+    // level: 0 = 宽屏完整, 1 = 中宽保留全部指标(缩进度条与分隔), 2 = 紧凑去容量括号保缓存+配额, 3 = 极简窄屏保配额, 4 = 超窄兜底
+    let ultra_compact = level >= 3;
+    let compact = level >= 2;
+    let sep = if level >= 1 {
         format!(" {}│{} ", c_frame(), RESET)
     } else {
         format!("  {}│{}  ", c_frame(), RESET)
@@ -130,8 +194,9 @@ fn build_line2(d: &DashboardInput<'_>, level: u8) -> String {
     let prefix2 = format!("{}╰─{} ", c_frame(), RESET);
     let bar_len = match level {
         0 => 16,
-        1 => 12,
-        _ => 8,
+        1 => 10,
+        2 => 8,
+        _ => 6,
     };
 
     let ctx_seg = match (d.used_pct, d.window_size > 0) {
@@ -139,6 +204,8 @@ fn build_line2(d: &DashboardInput<'_>, level: u8) -> String {
             let (bar, color) = render_progress_bar(pct, bar_len);
             if ultra_compact {
                 format!("{} {}{:.0}%{}", bar, color, pct, RESET)
+            } else if compact {
+                format!("{} {}{}{:.1}%{}", bar, BOLD, color, pct, RESET)
             } else {
                 let (used_str, limit_str) = format_context_pair(d.used_tokens, d.window_size);
                 format!(
@@ -193,8 +260,15 @@ fn build_line2(d: &DashboardInput<'_>, level: u8) -> String {
     }
 
     let mut line2 = format!("{}{}{}{}", prefix2, ctx_seg, sep, tok_seg);
+
+    if level <= 3 {
+        if let Some(quota_seg) = render_direct_quota(d, level) {
+            line2 = format!("{}{}{}", line2, sep, quota_seg);
+        }
+    }
+
     if let Some(usd) = d.cost_usd {
-        if !compact {
+        if level <= 1 {
             let cost_seg = format!("{}${:.2}{}", c_muted(), usd, RESET);
             let candidate = format!("{}{}{}", line2, sep, cost_seg);
             if visible_width(&candidate) + 1 <= d.term_width {
@@ -262,10 +336,10 @@ pub fn render_dashboard(d: &DashboardInput<'_>) -> String {
         )
     };
 
-    // 第二行根据实际测量列宽自动降级，确保任何分辨率下都不溢出折行
-    let start_level = if ultra_compact { 2 } else if compact { 1 } else { 0 };
+    // 第二行根据实际测量列宽自动降级，优先保住上下文、Token 消耗与直连 5h/周配额，确保永不溢出折行
+    let start_level = if ultra_compact { 3 } else if compact { 1 } else { 0 };
     let mut line2 = build_line2(d, start_level);
-    for next_level in (start_level + 1)..=2 {
+    for next_level in (start_level + 1)..=4 {
         if visible_width(&line2) + 1 <= term_width {
             break;
         }

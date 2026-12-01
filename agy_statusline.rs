@@ -9,6 +9,8 @@ mod ansi;
 mod route;
 #[path = "src/speed.rs"]
 mod speed;
+#[path = "src/quota.rs"]
+mod quota;
 #[path = "src/render.rs"]
 mod render;
 
@@ -17,9 +19,10 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use json::{parse_json, read_json_file, Json};
+use quota::extract_quota;
 use render::{render_dashboard, DashboardInput};
-use route::detect_route;
-use speed::{read_transcript_tail, update_speed};
+use route::{detect_route, RouteMode};
+use speed::{now_ms, read_transcript_tail, update_speed};
 
 fn home_dir() -> PathBuf {
     if let Ok(p) = env::var("USERPROFILE") {
@@ -223,6 +226,13 @@ fn main() {
         transcript_fb.as_ref().and_then(|fb| fb.last_completed_tps),
     );
 
+    // 仅在登录直连模式下提取 5 小时与周限剩余额度，网关与 API Key 模式不显示
+    let quota_summary = if matches!(route, RouteMode::Direct(_)) {
+        extract_quota(p, &model_name, now_ms())
+    } else {
+        None
+    };
+
     let output = render_dashboard(&DashboardInput {
         route: &route,
         model_name: &model_name,
@@ -236,6 +246,7 @@ fn main() {
         total_in,
         total_out,
         cache_hit_pct,
+        quota: quota_summary.as_ref(),
         cost_usd,
         term_width,
     });

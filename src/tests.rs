@@ -15,7 +15,7 @@ fn oauth_direct_ignores_residual_gemini_gateway_env() {
     let payload = parse_json(r#"{"plan_tier":"Pro","email":"user@gmail.com","model":{"display_name":"Gemini 4 Carbon (High)"}}"#);
     let cli_cfg = parse_json(r#"{"model":"Gemini 4 Carbon (High)","customModelsConfig":{"customModels":{}}}"#);
     let env_vars = RouteEnv {
-        google_gemini_base_url: Some("https://sub2.phets.online".into()),
+        google_gemini_base_url: Some("https://proxy.example.com".into()),
         ..RouteEnv::default()
     };
     assert_eq!(
@@ -39,12 +39,12 @@ fn gemini_provider_activates_gateway_and_unwraps_local_thinking_proxy() {
     // 1. 经 launch.mjs 改写为本地回环 UUID 代理时，自动还原真实上游域名
     let proxied_env = RouteEnv {
         google_gemini_base_url: Some("http://127.0.0.1:54321/12345678-abcd-ef01-2345-6789abcdef01".into()),
-        user_gemini_base_url: Some("https://sub2.phets.online/v1".into()),
+        user_gemini_base_url: Some("https://proxy.example.com/v1".into()),
         ..RouteEnv::default()
     };
     assert_eq!(
         detect_route_with_env(payload.as_ref(), cli_cfg.as_ref(), None, &proxied_env),
-        RouteMode::Gateway("sub2.phets.online".into())
+        RouteMode::Gateway("proxy.example.com".into())
     );
 
     // 2. modelProvider == "gemini" 且无自定义 URL 时识别为官方 Gemini API
@@ -117,7 +117,7 @@ fn context_pair_and_line_widths_never_overflow() {
 
     for width in [48usize, 62, 74, 85, 96, 120] {
         let out = render_dashboard(&DashboardInput {
-            route: &RouteMode::Gateway("sub2.phets.online".into()),
+            route: &RouteMode::Gateway("proxy.example.com".into()),
             model_name: "[Gateway] gemini-4-hydrogen-tiered-xhigh",
             effort: "xhigh",
             agent_state: "tool_use",
@@ -213,7 +213,7 @@ fn quota_matches_active_model_group_shows_both_resets_and_hides_in_gateway_mode(
     }
 
     // 4. 网关模式与 API Key 模式严格保持 2 行（╭─ / ╰─），即使传入 quota 也绝不显示第 3 行
-    for route in [RouteMode::Gateway("sub2.phets.online".into()), RouteMode::ApiKey("Gemini API".into())] {
+    for route in [RouteMode::Gateway("proxy.example.com".into()), RouteMode::ApiKey("Gemini API".into())] {
         let out_gw = render_dashboard(&DashboardInput {
             route: &route,
             model_name: "gemini-4-neon-xhigh",

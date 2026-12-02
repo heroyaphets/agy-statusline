@@ -55,12 +55,12 @@ Write-Host "`n已成功写入 agy statusLine 配置: $settingsPath" -ForegroundC
 Write-Host "原配置已备份至: $settingsPath.bak" -ForegroundColor DarkGray
 
 # 4. 现场真彩色渲染预览
-Write-Host "`n--- 预览 1：登录直连模式 ---" -ForegroundColor Cyan
-$sampleDirect = '{"conversation_id":"preview-direct","agent_state":"working","plan_tier":"Pro","terminal_width":112,"model":{"id":"Gemini 4 Neon (XHigh)","display_name":"Gemini 4 Neon (XHigh)","effort":"xhigh"},"context_window":{"context_window_size":1048576,"used_percentage":36.8,"total_input_tokens":142300,"total_output_tokens":18400,"current_usage":{"input_tokens":12000,"output_tokens":400,"cache_read_input_tokens":98000}},"cost":{"total_usd":0.42}}'
+Write-Host "`n--- 预览 1：登录直连模式（3 行，含 5h / 周额度与重置倒计时） ---" -ForegroundColor Cyan
+$sampleDirect = '{"conversation_id":"preview-direct","agent_state":"working","plan_tier":"Ultra","terminal_width":112,"model":{"id":"Gemini 4 Neon (XHigh)","display_name":"Gemini 4 Neon (XHigh)","effort":"xhigh"},"context_window":{"context_window_size":1048576,"used_percentage":36.8,"total_input_tokens":142300,"total_output_tokens":18400,"current_usage":{"input_tokens":12000,"output_tokens":400,"cache_read_input_tokens":98000}},"quota":{"gemini-5h":{"remaining_fraction":0.8411,"reset_in_seconds":10740},"gemini-weekly":{"remaining_fraction":0.9336,"reset_in_seconds":540000}}}'
 $sampleDirect | & $exePath
 Write-Host ""
 
-Write-Host "`n--- 预览 2：走网关模式 ---" -ForegroundColor Cyan
+Write-Host "`n--- 预览 2：走网关模式（自动收拢为 2 行，不显示直连额度） ---" -ForegroundColor Cyan
 $env:AGY_LLM_GATEWAY_URL = "https://gateway.example.com/v1"
 $sampleGw = '{"conversation_id":"preview-gw","agent_state":"idle","terminal_width":112,"model":{"id":"claude-opus-4-6","display_name":"claude-opus-4-6","effort":"high"},"context_window":{"context_window_size":200000,"used_percentage":78.6,"total_input_tokens":96200,"total_output_tokens":12100,"current_usage":{"input_tokens":35000,"output_tokens":1200,"cache_read_input_tokens":121000}}}'
 $sampleGw | & $exePath

@@ -1,4 +1,6 @@
-// 双行仪表盘排版与自适应列宽渲染
+// 双行/三行自适应仪表盘排版：
+// - 直连且存在配额时为 3 行（╭─ / ├─ / ╰─），第 3 行独立展示 5h 与周剩余额度及重置倒计时
+// - 网关 / API Key 或无配额时自动收拢为 2 行（╭─ / ╰─）
 
 use crate::ansi::{
     c_amber, c_amber_soft, c_blue, c_cyan, c_dim, c_frame, c_green, c_green_soft, c_muted,
@@ -130,29 +132,33 @@ fn quota_color(pct: f64) -> String {
     }
 }
 
-fn format_quota_item(label: &str, bucket: &QuotaBucket, tight: bool, show_low_reset: bool) -> String {
+fn format_quota_line_item(full_label: &str, short_label: &str, bucket: &QuotaBucket, level: u8) -> String {
     let pct = bucket.remaining_pct.clamp(0.0, 100.0);
-    let pct_str = if tight {
+    let label = if level == 0 { full_label } else { short_label };
+    let pct_str = if level >= 2 {
         format!("{:.0}%", pct)
     } else {
         format!("{:.2}%", pct)
     };
     let color = quota_color(pct);
-    let space = if tight { "" } else { " " };
-    let reset_hint = if show_low_reset && pct <= 20.0 {
-        bucket
-            .reset_in_secs
-            .map(|s| format!("{}({}){}", c_dim(), format_reset_compact(s), RESET))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let reset_hint = bucket
+        .reset_in_secs
+        .map(|s| {
+            let dur = format_reset_compact(s);
+            if level == 0 {
+                format!(" {}({}后重置){}", c_dim(), dur, RESET)
+            } else {
+                format!(" {}({}){}", c_dim(), dur, RESET)
+            }
+        })
+        .unwrap_or_default();
+
     format!(
-        "{}{}{}{}{}{}{}{}",
+        "{}{}{} {}{}{}{}{}",
         c_muted(),
         label,
         RESET,
-        space,
+        BOLD,
         color,
         pct_str,
         RESET,
@@ -160,43 +166,38 @@ fn format_quota_item(label: &str, bucket: &QuotaBucket, tight: bool, show_low_re
     )
 }
 
-fn render_direct_quota(d: &DashboardInput<'_>, level: u8) -> Option<String> {
-    // 严格约束：仅直连模式展示 5 小时与周限剩余额度，网关 / API Key 模式永不显示
-    if !matches!(d.route, RouteMode::Direct(_)) {
-        return None;
-    }
-    let q = d.quota?;
-    if q.is_empty() {
-        return None;
-    }
-    let tight = level >= 3;
-    let show_low_reset = level <= 2;
-    let joiner = if level == 0 { "  " } else { " " };
+fn build_line3(q: &QuotaSummary, level: u8) -> String {
+    let prefix3 = format!("{}╰─{} ", c_frame(), RESET);
+    let sep = if level == 0 {
+        format!("  {}│{}  ", c_frame(), RESET)
+    } else {
+        format!(" {}│{} ", c_frame(), RESET)
+    };
     let mut parts = Vec::with_capacity(2);
     if let Some(ref b5) = q.five_hour {
-        parts.push(format_quota_item("5h", b5, tight, show_low_reset));
+        parts.push(format_quota_line_item("5h额度", "5h", b5, level));
     }
     if let Some(ref bw) = q.weekly {
-        parts.push(format_quota_item("周", bw, tight, show_low_reset));
+        parts.push(format_quota_line_item("周额度", "周", bw, level));
     }
-    (!parts.is_empty()).then(|| parts.join(joiner))
+    format!("{}{}", prefix3, parts.join(&sep))
 }
 
-fn build_line2(d: &DashboardInput<'_>, level: u8) -> String {
-    // level: 0 = 宽屏完整, 1 = 中宽保留全部指标(缩进度条与分隔), 2 = 紧凑去容量括号保缓存+配额, 3 = 极简窄屏保配额, 4 = 超窄兜底
-    let ultra_compact = level >= 3;
-    let compact = level >= 2;
-    let sep = if level >= 1 {
+fn build_line2(d: &DashboardInput<'_>, level: u8, has_line3: bool) -> String {
+    // level: 0 = 宽屏完整, 1 = 紧凑, 2 = 极简窄屏
+    let ultra_compact = level >= 2;
+    let compact = level >= 1;
+    let sep = if ultra_compact {
         format!(" {}│{} ", c_frame(), RESET)
     } else {
         format!("  {}│{}  ", c_frame(), RESET)
     };
-    let prefix2 = format!("{}╰─{} ", c_frame(), RESET);
+    let branch = if has_line3 { "├─" } else { "╰─" };
+    let prefix2 = format!("{}{}{} ", c_frame(), branch, RESET);
     let bar_len = match level {
         0 => 16,
-        1 => 10,
-        2 => 8,
-        _ => 6,
+        1 => 12,
+        _ => 8,
     };
 
     let ctx_seg = match (d.used_pct, d.window_size > 0) {
@@ -204,8 +205,6 @@ fn build_line2(d: &DashboardInput<'_>, level: u8) -> String {
             let (bar, color) = render_progress_bar(pct, bar_len);
             if ultra_compact {
                 format!("{} {}{:.0}%{}", bar, color, pct, RESET)
-            } else if compact {
-                format!("{} {}{}{:.1}%{}", bar, BOLD, color, pct, RESET)
             } else {
                 let (used_str, limit_str) = format_context_pair(d.used_tokens, d.window_size);
                 format!(
@@ -260,15 +259,8 @@ fn build_line2(d: &DashboardInput<'_>, level: u8) -> String {
     }
 
     let mut line2 = format!("{}{}{}{}", prefix2, ctx_seg, sep, tok_seg);
-
-    if level <= 3 {
-        if let Some(quota_seg) = render_direct_quota(d, level) {
-            line2 = format!("{}{}{}", line2, sep, quota_seg);
-        }
-    }
-
     if let Some(usd) = d.cost_usd {
-        if level <= 1 {
+        if !compact {
             let cost_seg = format!("{}${:.2}{}", c_muted(), usd, RESET);
             let candidate = format!("{}{}{}", line2, sep, cost_seg);
             if visible_width(&candidate) + 1 <= d.term_width {
@@ -289,7 +281,14 @@ pub fn render_dashboard(d: &DashboardInput<'_>) -> String {
         format!("  {}│{}  ", c_frame(), RESET)
     };
 
-    // 网关模式下剥离模型名重复的 "[Gateway] " 前缀，保持视觉干净
+    // 仅登录直连且存在有效配额时渲染第 3 行；网关 / API Key 模式严格保持 2 行
+    let active_quota = if matches!(d.route, RouteMode::Direct(_)) {
+        d.quota.filter(|q| !q.is_empty())
+    } else {
+        None
+    };
+    let has_line3 = active_quota.is_some();
+
     let clean_model = if matches!(d.route, RouteMode::Gateway(_)) {
         d.model_name.strip_prefix("[Gateway] ").unwrap_or(d.model_name)
     } else {
@@ -309,7 +308,7 @@ pub fn render_dashboard(d: &DashboardInput<'_>) -> String {
     let fixed_w1 = visible_width(&prefix1)
         + visible_width(&route_seg)
         + visible_width(&sep) * (if ultra_compact { 2 } else { 3 })
-        + 2 // "◈ "
+        + 2
         + visible_width(&effort_tag)
         + visible_width(&speed_seg)
         + if ultra_compact { 0 } else { visible_width(&state_seg) }
@@ -336,15 +335,25 @@ pub fn render_dashboard(d: &DashboardInput<'_>) -> String {
         )
     };
 
-    // 第二行根据实际测量列宽自动降级，优先保住上下文、Token 消耗与直连 5h/周配额，确保永不溢出折行
-    let start_level = if ultra_compact { 3 } else if compact { 1 } else { 0 };
-    let mut line2 = build_line2(d, start_level);
-    for next_level in (start_level + 1)..=4 {
+    let start_level2 = if ultra_compact { 2 } else if compact { 1 } else { 0 };
+    let mut line2 = build_line2(d, start_level2, has_line3);
+    for next_level in (start_level2 + 1)..=2 {
         if visible_width(&line2) + 1 <= term_width {
             break;
         }
-        line2 = build_line2(d, next_level);
+        line2 = build_line2(d, next_level, has_line3);
     }
 
-    format!("{}\n{}", line1, line2)
+    if let Some(q) = active_quota {
+        let mut line3 = build_line3(q, 0);
+        for next_level in 1..=2 {
+            if visible_width(&line3) + 1 <= term_width {
+                break;
+            }
+            line3 = build_line3(q, next_level);
+        }
+        format!("{}\n{}\n{}", line1, line2, line3)
+    } else {
+        format!("{}\n{}", line1, line2)
+    }
 }

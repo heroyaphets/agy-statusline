@@ -1,8 +1,10 @@
 // 核心回归测试：覆盖路由全场景切换、工具耗时剥离、状态徽标与列宽自适应
 
+use std::collections::BTreeMap;
+
 use crate::ansi::{format_context_pair, visible_width};
 use crate::json::parse_json;
-use crate::quota::extract_quota;
+use crate::quota::{extract_quota_with_store, merge_quota_snapshot, StoredQuota};
 use crate::render::{render_dashboard, render_state_badge, DashboardInput};
 use crate::route::{detect_route_with_env, RouteEnv, RouteMode};
 use crate::speed::{parse_rfc3339_ms, update_speed_in_memory, SessionMetrics, SpeedDisplay};
@@ -144,64 +146,73 @@ fn context_pair_and_line_widths_never_overflow() {
 }
 
 #[test]
-fn quota_matches_active_model_group_and_hides_in_gateway_mode() {
+fn quota_matches_active_model_group_shows_both_resets_and_hides_in_gateway_mode() {
     let payload = parse_json(
         r#"{
+            "email": "test@gmail.com",
             "quota": {
-                "gemini-5h": { "remaining_fraction": 0.9834, "reset_in_seconds": 16680 },
-                "gemini-weekly": { "remaining_fraction": 0.9910, "reset_in_seconds": 601200 },
+                "gemini-5h": { "remaining_fraction": 0.841134, "reset_time": "2026-12-02T05:21:26Z" },
+                "gemini-weekly": { "remaining_fraction": 0.933634, "reset_time": "2026-12-08T08:43:09Z" },
                 "3p-5h": { "remaining_fraction": 0.15, "reset_in_seconds": 8100 },
                 "3p-weekly": { "remaining_fraction": 0.42, "reset_time": "2026-12-08T08:43:09Z" }
             }
         }"#,
     );
-    let now = parse_rfc3339_ms("2026-12-01T09:03:00Z").unwrap();
+    let now = parse_rfc3339_ms("2026-12-02T02:21:26Z").unwrap();
+    let mut store = BTreeMap::new();
 
-    // 1. Gemini 模型应精确命中 gemini-5h (98%) 与 gemini-weekly (99%)
-    let q_gem = extract_quota(payload.as_ref(), "Gemini 4 Neon (XHigh)", now).unwrap();
-    assert_eq!(q_gem.five_hour.as_ref().unwrap().remaining_pct.round() as u32, 98);
-    assert_eq!(q_gem.weekly.as_ref().unwrap().remaining_pct.round() as u32, 99);
+    // 1. Gemini 模型精确命中 gemini-5h (84.11%, 3h) 与 gemini-weekly (93.36%, 6d6h)
+    let (q_gem_opt, dirty1) =
+        extract_quota_with_store(payload.as_ref(), "Gemini 4 Neon (XHigh)", "test@gmail.com", now, &mut store);
+    assert!(dirty1);
+    let q_gem = q_gem_opt.unwrap();
+    assert!((q_gem.five_hour.as_ref().unwrap().remaining_pct - 84.1134).abs() < 0.01);
+    assert_eq!(q_gem.five_hour.as_ref().unwrap().reset_in_secs, Some(10800));
+    assert!((q_gem.weekly.as_ref().unwrap().remaining_pct - 93.3634).abs() < 0.01);
 
-    // 2. Claude/GPT 模型应精确切换到 3p-5h (15%) 与 3p-weekly (42%)
-    let q_3p = extract_quota(payload.as_ref(), "Claude Opus 5.5", now).unwrap();
+    // 2. Claude/GPT 模型精确切换到 3p-5h (15%) 与 3p-weekly (42%)
+    let (q_3p_opt, _) =
+        extract_quota_with_store(payload.as_ref(), "Claude Opus 5.5", "test@gmail.com", now, &mut store);
+    let q_3p = q_3p_opt.unwrap();
     assert_eq!(q_3p.five_hour.as_ref().unwrap().remaining_pct.round() as u32, 15);
     assert_eq!(q_3p.weekly.as_ref().unwrap().remaining_pct.round() as u32, 42);
 
-    // 3. 直连模式展示 5h 与周剩余额度（含低额度倒计时），且各宽度下均不溢出
-    for width in [50usize, 68, 82, 96, 118] {
+    // 3. 直连模式输出 3 行（╭─ / ├─ / ╰─），第 3 行独立展示 5h 与周额度及重置倒计时，各宽度均不溢出
+    for width in [48usize, 62, 74, 96, 120] {
         let out_direct = render_dashboard(&DashboardInput {
-            route: &RouteMode::Direct("Pro".into()),
-            model_name: "Claude Opus 5.5",
-            effort: "high",
+            route: &RouteMode::Direct("Ultra".into()),
+            model_name: "Gemini 4 Neon (XHigh)",
+            effort: "xhigh",
             agent_state: "idle",
             tool_confirm_pending: false,
             speed: &SpeedDisplay::Cached(72.5),
-            used_tokens: 78_000,
-            window_size: 200_000,
-            used_pct: Some(39.0),
-            total_in: 142_000,
-            total_out: 18_400,
-            cache_hit_pct: Some(89.09),
-            quota: Some(&q_3p),
+            used_tokens: 401_000,
+            window_size: 1_048_576,
+            used_pct: Some(38.2),
+            total_in: 401_000,
+            total_out: 386_000,
+            cache_hit_pct: Some(99.43),
+            quota: Some(&q_gem),
             cost_usd: None,
             term_width: width,
         });
-        for line in out_direct.lines() {
+        let lines: Vec<&str> = out_direct.lines().collect();
+        assert_eq!(lines.len(), 3, "direct mode with quota must render 3 lines at width={}", width);
+        assert!(lines[1].contains("├─"), "line 2 should use ├─ when line 3 exists");
+        assert!(lines[2].contains("╰─"), "line 3 should use ╰─");
+        for line in &lines {
             assert!(visible_width(line) <= width, "direct width={} overflowed: {}", width, line);
         }
-        if width >= 82 {
-            assert!(out_direct.contains("5h") && out_direct.contains("15.00%"), "missing 2-dec 5h quota at width={}: {}", width, out_direct);
-            assert!(out_direct.contains("周") && out_direct.contains("42.00%"), "missing 2-dec weekly quota at width={}: {}", width, out_direct);
-        } else if width >= 68 {
-            assert!(out_direct.contains("5h") && out_direct.contains("15"), "missing 5h quota at width={}", width);
-            assert!(out_direct.contains("周") && out_direct.contains("42"), "missing weekly quota at width={}", width);
-        }
-        if width >= 96 {
-            assert!(out_direct.contains("2h15m"), "low quota should show reset countdown at wide width");
+        if width >= 62 {
+            assert!(lines[2].contains("5h额度") && lines[2].contains("84.11%") && lines[2].contains("(3h后重置)"));
+            assert!(lines[2].contains("周额度") && lines[2].contains("93.36%") && lines[2].contains("(6d6h后重置)"));
+        } else {
+            assert!(lines[2].contains("5h") && lines[2].contains("(3h)"));
+            assert!(lines[2].contains("周") && lines[2].contains("(6d6h)"));
         }
     }
 
-    // 4. 网关模式与 API Key 模式即使传入了 quota 数据也绝不显示
+    // 4. 网关模式与 API Key 模式严格保持 2 行（╭─ / ╰─），即使传入 quota 也绝不显示第 3 行
     for route in [RouteMode::Gateway("sub2.phets.online".into()), RouteMode::ApiKey("Gemini API".into())] {
         let out_gw = render_dashboard(&DashboardInput {
             route: &route,
@@ -218,9 +229,45 @@ fn quota_matches_active_model_group_and_hides_in_gateway_mode() {
             cache_hit_pct: Some(89.09),
             quota: Some(&q_gem),
             cost_usd: Some(0.42),
-            term_width: 120,
+            term_width: 130,
         });
-        assert!(!out_gw.contains("5h"), "gateway/api must not show 5h quota: {}", out_gw);
-        assert!(!out_gw.contains("周"), "gateway/api must not show weekly quota: {}", out_gw);
+        let gw_lines: Vec<&str> = out_gw.lines().collect();
+        assert_eq!(gw_lines.len(), 2, "gateway/api mode must render exactly 2 lines: {}", out_gw);
+        assert!(gw_lines[1].contains("╰─"), "line 2 should close with ╰─ in gateway mode");
+        assert!(!out_gw.contains("5h") && !out_gw.contains("周"), "gateway/api must not show quota: {}", out_gw);
     }
+}
+
+#[test]
+fn cross_window_quota_sync_resolves_stale_windows_and_resets() {
+    let now = parse_rfc3339_ms("2026-12-02T02:21:00Z").unwrap();
+    let reset_cycle1 = parse_rfc3339_ms("2026-12-02T05:21:26Z").unwrap();
+    let reset_cycle2 = parse_rfc3339_ms("2026-12-02T10:21:26Z").unwrap();
+
+    // 窗口 1 最新消耗到 84.42%
+    let active_win = StoredQuota { remaining_fraction: 0.8442, reset_time_ms: reset_cycle1, updated_at_ms: now };
+    // 窗口 2 空闲仍持有旧快照 87.30% -> 合并后必须同步采用 84.42%
+    let stale_win = StoredQuota { remaining_fraction: 0.8730, reset_time_ms: reset_cycle1, updated_at_ms: now + 5000 };
+    let (merged, changed) = merge_quota_snapshot(stale_win, Some(active_win), now + 5000);
+    assert!(!changed);
+    assert!((merged.remaining_fraction - 0.8442).abs() < 1e-6);
+
+    // 下一周期额度重置回 99.50%（reset_time 推进 5 小时） -> 必须采用新周期数值
+    let new_cycle = StoredQuota { remaining_fraction: 0.9950, reset_time_ms: reset_cycle2, updated_at_ms: reset_cycle1 + 10_000 };
+    let (merged2, changed2) = merge_quota_snapshot(new_cycle, Some(active_win), reset_cycle1 + 10_000);
+    assert!(changed2);
+    assert!((merged2.remaining_fraction - 0.9950).abs() < 1e-6);
+
+    // 两个窗口同账号共享同步，不同账号严格隔离
+    let mut store = BTreeMap::new();
+    let p_win1 = parse_json(r#"{"email":"a@gmail.com","quota":{"gemini-5h":{"remaining_fraction":0.8442,"reset_time":"2026-12-02T05:21:26Z"}}}"#);
+    let p_win2_stale = parse_json(r#"{"email":"a@gmail.com","quota":{"gemini-5h":{"remaining_fraction":0.8730,"reset_time":"2026-12-02T05:21:26Z"}}}"#);
+    let p_other_acct = parse_json(r#"{"email":"b@gmail.com","quota":{"gemini-5h":{"remaining_fraction":0.9900,"reset_time":"2026-12-02T05:21:26Z"}}}"#);
+
+    let _ = extract_quota_with_store(p_win1.as_ref(), "Gemini 4 Neon", "a@gmail.com", now, &mut store);
+    let (q_win2, _) = extract_quota_with_store(p_win2_stale.as_ref(), "Gemini 4 Carbon", "a@gmail.com", now + 60_000, &mut store);
+    assert!((q_win2.unwrap().five_hour.unwrap().remaining_pct - 84.42).abs() < 0.01);
+
+    let (q_other, _) = extract_quota_with_store(p_other_acct.as_ref(), "Gemini 4 Neon", "b@gmail.com", now + 60_000, &mut store);
+    assert!((q_other.unwrap().five_hour.unwrap().remaining_pct - 99.00).abs() < 0.01);
 }

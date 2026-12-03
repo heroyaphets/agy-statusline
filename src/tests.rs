@@ -271,3 +271,44 @@ fn cross_window_quota_sync_resolves_stale_windows_and_resets() {
     let (q_other, _) = extract_quota_with_store(p_other_acct.as_ref(), "Gemini 4 Neon", "b@gmail.com", now + 60_000, &mut store);
     assert!((q_other.unwrap().five_hour.unwrap().remaining_pct - 99.00).abs() < 0.01);
 }
+
+#[test]
+fn quota_sync_rejects_100pct_placeholder_and_self_heals_poisoned_cache() {
+    let now = parse_rfc3339_ms("2026-12-03T08:58:00Z").unwrap();
+    let real_weekly_reset = parse_rfc3339_ms("2026-12-08T08:43:09Z").unwrap();
+    let bogus_7d_reset = now + 7 * 86_400 * 1000; // 启动期瞬态占位：100% + now+7d
+
+    let real_weekly = StoredQuota {
+        remaining_fraction: 0.6160,
+        reset_time_ms: real_weekly_reset,
+        updated_at_ms: now,
+    };
+    let placeholder_100 = StoredQuota {
+        remaining_fraction: 1.0,
+        reset_time_ms: bogus_7d_reset,
+        updated_at_ms: now + 1000,
+    };
+
+    // 场景 1：已有未到期的真实消耗 61.60%，收到瞬态 100% + now+7d 占位 -> 必须拒绝，保持 61.60%
+    let (m1, changed1) = merge_quota_snapshot(placeholder_100, Some(real_weekly), now + 1000);
+    assert!(!changed1);
+    assert!((m1.remaining_fraction - 0.6160).abs() < 1e-6);
+    assert_eq!(m1.reset_time_ms, real_weekly_reset);
+
+    // 场景 2：缓存已被旧版本污染为 100% + Dec 10，收到真实 61.60% + Dec 8 -> 必须立即自愈覆盖为 61.60%
+    let (m2, changed2) = merge_quota_snapshot(real_weekly, Some(placeholder_100), now + 2000);
+    assert!(changed2);
+    assert!((m2.remaining_fraction - 0.6160).abs() < 1e-6);
+    assert_eq!(m2.reset_time_ms, real_weekly_reset);
+
+    // 场景 3：真正到期后（now >= Dec 8 08:43:09Z）重置回 100% -> 正常接受新周期
+    let after_expiry = real_weekly_reset + 5_000;
+    let legit_reset = StoredQuota {
+        remaining_fraction: 1.0,
+        reset_time_ms: after_expiry + 7 * 86_400 * 1000,
+        updated_at_ms: after_expiry,
+    };
+    let (m3, changed3) = merge_quota_snapshot(legit_reset, Some(real_weekly), after_expiry);
+    assert!(changed3);
+    assert!((m3.remaining_fraction - 1.0).abs() < 1e-6);
+}

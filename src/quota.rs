@@ -147,9 +147,11 @@ fn group_match_score(bucket_id: &str, group: ModelGroup) -> u8 {
 fn resolve_reset_time_ms(obj: &Json, now_ms: u64) -> u64 {
     if let Some(ts_str) = obj.get("reset_time").and_then(|v| v.as_str()) {
         if let Some(reset_ms) = parse_rfc3339_ms(ts_str) {
-            if reset_ms > now_ms {
-                return reset_ms;
+            // reset_time 存在且非 Unix 零点时以绝对时间为准；已过期直接返回 0，绝不回退到可能陈旧的 reset_in_seconds
+            if reset_ms > 0 {
+                return if reset_ms > now_ms { reset_ms } else { 0 };
             }
+            return 0;
         }
     }
     if let Some(secs) = obj.get("reset_in_seconds").and_then(|v| v.as_u64()) {
@@ -247,7 +249,11 @@ fn save_quota_store(path: &Path, store: &BTreeMap<String, StoredQuota>, now_ms: 
     }
 }
 
-/// 合并当前窗口收到的配额与跨窗口共享缓存，返回真实最新值及缓存是否需要更新
+/// 合并当前窗口收到的配额与跨窗口共享缓存，返回真实最新值及缓存是否需要更新。
+/// 核心不变量：
+/// 1. 未到期的真实消耗记录（<99.9%）绝不被瞬态 100% 占位快照（如启动期 now+7d 默认桶）覆盖；
+/// 2. 一旦缓存里存在 100% 占位而当前收到真实消耗（<99.9%），立即自愈覆盖；
+/// 3. 仅在同一未到期重置周期内取更低剩余额度，或用未到期真实缓存覆盖已过期/未初始化的旧窗口。
 pub fn merge_quota_snapshot(
     incoming: StoredQuota,
     cached: Option<StoredQuota>,
@@ -257,30 +263,27 @@ pub fn merge_quota_snapshot(
         return (incoming, true);
     };
 
-    // 1. 缓存已过重置时间或已过期 -> 直接采用当前窗口新数据
-    if now_ms.saturating_sub(c.updated_at_ms) > CACHE_TTL_MS {
-        return (incoming, true);
-    }
-    if c.reset_time_ms > 0 && now_ms >= c.reset_time_ms {
+    let cache_expired = now_ms.saturating_sub(c.updated_at_ms) > CACHE_TTL_MS
+        || (c.reset_time_ms > 0 && now_ms >= c.reset_time_ms);
+    if cache_expired {
         return (incoming, true);
     }
 
-    // 2. 比较重置周期：重置时间更晚（超出抖动容差）的一方属于新一轮刷新周期
-    if incoming.reset_time_ms > 0 && c.reset_time_ms > 0 {
-        if incoming.reset_time_ms > c.reset_time_ms.saturating_add(RESET_JITTER_MS) {
-            return (incoming, true);
-        }
-        if c.reset_time_ms > incoming.reset_time_ms.saturating_add(RESET_JITTER_MS) {
-            return (c, false);
-        }
-    } else if incoming.reset_time_ms > 0 && c.reset_time_ms == 0 {
-        return (incoming, true);
-    } else if c.reset_time_ms > 0 && incoming.reset_time_ms == 0 {
+    let cache_has_consumption = c.remaining_fraction < 0.999;
+    let incoming_is_placeholder_full = incoming.remaining_fraction >= 0.9999;
+    let cache_is_unexpired = c.reset_time_ms > now_ms;
+    let incoming_is_expired_or_unset = incoming.reset_time_ms == 0 || incoming.reset_time_ms <= now_ms;
+
+    // 1. 缓存正处于未到期的真实消耗周期：拒绝瞬态 100% 占位或已过期的旧窗口覆盖
+    if cache_has_consumption && cache_is_unexpired && (incoming_is_placeholder_full || incoming_is_expired_or_unset) {
         return (c, false);
     }
 
-    // 3. 同一重置周期内额度单调递减：数值更低的一方一定更新
-    if c.remaining_fraction + 1e-6 < incoming.remaining_fraction {
+    // 2. 同一未到期重置周期内额度单调递减：数值更低的一方一定更新
+    let same_active_cycle = cache_is_unexpired
+        && incoming.reset_time_ms > now_ms
+        && c.reset_time_ms.abs_diff(incoming.reset_time_ms) <= RESET_JITTER_MS;
+    if same_active_cycle && c.remaining_fraction + 1e-6 < incoming.remaining_fraction {
         let merged = StoredQuota {
             remaining_fraction: c.remaining_fraction,
             reset_time_ms: c.reset_time_ms.max(incoming.reset_time_ms),
@@ -289,6 +292,7 @@ pub fn merge_quota_snapshot(
         return (merged, false);
     }
 
+    // 3. 其他情况（包含新周期、服务端真实下调或自愈覆盖旧 100% 占位）一律信任当前实时上报
     let changed = (incoming.remaining_fraction - c.remaining_fraction).abs() > 1e-6
         || incoming.reset_time_ms != c.reset_time_ms;
     (incoming, changed)

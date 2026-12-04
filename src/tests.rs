@@ -312,3 +312,57 @@ fn quota_sync_rejects_100pct_placeholder_and_self_heals_poisoned_cache() {
     assert!(changed3);
     assert!((m3.remaining_fraction - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn quota_sync_blocks_cross_account_carryover_on_account_switch_and_never_caches_empty_email() {
+    let now = parse_rfc3339_ms("2026-12-04T03:16:12Z").unwrap();
+    let mut store = BTreeMap::new();
+
+    // 1. 账号 A 正常消耗到 48.18% (Dec 8 08:43:09Z)
+    let p_acct_a = parse_json(
+        r#"{"email":"acct_a@example.com","quota":{"gemini-weekly":{"remaining_fraction":0.481766,"reset_time":"2026-12-08T08:43:09Z"}}}"#,
+    );
+    let (qa, dirty_a) = extract_quota_with_store(p_acct_a.as_ref(), "Gemini 4 Neon", "acct_a@example.com", now, &mut store);
+    assert!(dirty_a);
+    assert!((qa.unwrap().weekly.unwrap().remaining_pct - 48.1766).abs() < 0.01);
+
+    // 2. /logout 过渡态 email 为空 -> 绝不污染共享缓存
+    let p_logout = parse_json(
+        r#"{"email":"","quota":{"gemini-weekly":{"remaining_fraction":0.481766,"reset_time":"2026-12-08T08:43:09Z"}}}"#,
+    );
+    let (_, dirty_empty) = extract_quota_with_store(p_logout.as_ref(), "Gemini 4 Neon", "", now + 1000, &mut store);
+    assert!(!dirty_empty);
+    assert!(!store.contains_key("default|gemini-weekly"));
+
+    // 3. 原地切到新号 B 瞬间，AGY 夹带账号 A 的旧配额 (0.481766, Dec 8 08:43:09Z) -> 必须拦截串号残留，不写入 B 的缓存
+    let p_bleed = parse_json(
+        r#"{"email":"acct_b@example.com","quota":{"gemini-weekly":{"remaining_fraction":0.481766,"reset_time":"2026-12-08T08:43:09Z"}}}"#,
+    );
+    let (qb_bleed, dirty_b_bleed) = extract_quota_with_store(p_bleed.as_ref(), "Gemini 4 Neon", "acct_b@example.com", now + 2000, &mut store);
+    assert!(!dirty_b_bleed);
+    assert!(qb_bleed.is_none(), "cross-account carryover should be suppressed until real quota loads");
+    assert!(!store.contains_key("acct_b@example.com|gemini-weekly"));
+
+    // 4. 随后 AGY 刷出新号 B 的真实配额 (99.65%, Dec 8 06:11:03Z) -> 立刻准确记录并展示
+    let p_b_real = parse_json(
+        r#"{"email":"acct_b@example.com","quota":{"gemini-weekly":{"remaining_fraction":0.996548,"reset_time":"2026-12-08T06:11:03Z"}}}"#,
+    );
+    let (qb_real, dirty_b_real) = extract_quota_with_store(p_b_real.as_ref(), "Gemini 4 Neon", "acct_b@example.com", now + 4000, &mut store);
+    assert!(dirty_b_real);
+    assert!((qb_real.unwrap().weekly.unwrap().remaining_pct - 99.6548).abs() < 0.01);
+
+    // 5. 若某账号缓存超 2 分钟未刷新且实时持续上报未消耗 100% (1970-01-01)，不再永久锁死旧值
+    let stale_cached = StoredQuota {
+        remaining_fraction: 0.481766,
+        reset_time_ms: parse_rfc3339_ms("2026-12-08T08:43:09Z").unwrap(),
+        updated_at_ms: now,
+    };
+    let incoming_unset_100 = StoredQuota {
+        remaining_fraction: 1.0,
+        reset_time_ms: 0,
+        updated_at_ms: now + 180_000,
+    };
+    let (m_after_3m, changed_after_3m) = merge_quota_snapshot(incoming_unset_100, Some(stale_cached), now + 180_000);
+    assert!(changed_after_3m);
+    assert!((m_after_3m.remaining_fraction - 1.0).abs() < 1e-6);
+}

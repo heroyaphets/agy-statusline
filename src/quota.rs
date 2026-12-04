@@ -12,6 +12,8 @@ use crate::speed::parse_rfc3339_ms;
 
 const RESET_JITTER_MS: u64 = 120_000;
 const CACHE_TTL_MS: u64 = 24 * 3600 * 1000;
+const UNSET_FULL_OVERRIDE_WINDOW_MS: u64 = 120_000; // 未初始化 100%（1970-01-01）仅在 2 分钟内借用同账号刚刷新的缓存，避免长久锁死
+const CROSS_ACCT_RESET_TOL_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaBucket {
@@ -221,7 +223,7 @@ fn save_quota_store(path: &Path, store: &BTreeMap<String, StoredQuota>, now_ms: 
     let cutoff = now_ms.saturating_sub(CACHE_TTL_MS);
     let mut entries: Vec<(&String, &StoredQuota)> = store
         .iter()
-        .filter(|(_, q)| q.updated_at_ms >= cutoff)
+        .filter(|(k, q)| !k.starts_with("default|") && q.updated_at_ms >= cutoff)
         .collect();
     entries.sort_by(|a, b| b.1.updated_at_ms.cmp(&a.1.updated_at_ms));
     entries.truncate(32);
@@ -251,9 +253,10 @@ fn save_quota_store(path: &Path, store: &BTreeMap<String, StoredQuota>, now_ms: 
 
 /// 合并当前窗口收到的配额与跨窗口共享缓存，返回真实最新值及缓存是否需要更新。
 /// 核心不变量：
-/// 1. 未到期的真实消耗记录（<99.9%）绝不被瞬态 100% 占位快照（如启动期 now+7d 默认桶）覆盖；
-/// 2. 一旦缓存里存在 100% 占位而当前收到真实消耗（<99.9%），立即自愈覆盖；
-/// 3. 仅在同一未到期重置周期内取更低剩余额度，或用未到期真实缓存覆盖已过期/未初始化的旧窗口。
+/// 1. 瞬态 100% + 未来重置时间占位（如启动期 now+7d 默认桶）绝不覆盖未到期的真实消耗周期；
+/// 2. 未初始化 100%（reset=0 / 1970-01-01）仅在缓存于 2 分钟内刚更新过时暂借缓存，绝不长久锁死新号或重置号；
+/// 3. 同一未到期重置周期内取更低剩余额度，实现多开窗口同账号实时同步；
+/// 4. 其他情况（新周期、自愈覆盖、过期缓存）一律信任实时上报。
 pub fn merge_quota_snapshot(
     incoming: StoredQuota,
     cached: Option<StoredQuota>,
@@ -270,13 +273,21 @@ pub fn merge_quota_snapshot(
     }
 
     let cache_has_consumption = c.remaining_fraction < 0.999;
-    let incoming_is_placeholder_full = incoming.remaining_fraction >= 0.9999;
     let cache_is_unexpired = c.reset_time_ms > now_ms;
-    let incoming_is_expired_or_unset = incoming.reset_time_ms == 0 || incoming.reset_time_ms <= now_ms;
+    let cache_recently_active = now_ms.saturating_sub(c.updated_at_ms) <= UNSET_FULL_OVERRIDE_WINDOW_MS;
 
-    // 1. 缓存正处于未到期的真实消耗周期：拒绝瞬态 100% 占位或已过期的旧窗口覆盖
-    if cache_has_consumption && cache_is_unexpired && (incoming_is_placeholder_full || incoming_is_expired_or_unset) {
-        return (c, false);
+    // 1. 缓存正处于未到期真实消耗周期：
+    if cache_has_consumption && cache_is_unexpired {
+        // 1a. 瞬态占位：100% 且带未来重置时间（如 now+7d），不可能在当前周期到期前提前重置 -> 拒绝
+        if incoming.remaining_fraction >= 0.9999 && incoming.reset_time_ms > now_ms {
+            return (c, false);
+        }
+        // 1b. 旧窗口已过期快照，或同账号刚启动瞬间的未初始化 100%（reset=0，仅限缓存 2 分钟内活跃） -> 借用缓存
+        let incoming_expired_with_data = incoming.reset_time_ms == 0 && incoming.remaining_fraction < 0.999;
+        let incoming_unset_full = incoming.remaining_fraction >= 0.9999 && incoming.reset_time_ms == 0;
+        if incoming_expired_with_data || (incoming_unset_full && cache_recently_active) {
+            return (c, false);
+        }
     }
 
     // 2. 同一未到期重置周期内额度单调递减：数值更低的一方一定更新
@@ -292,16 +303,50 @@ pub fn merge_quota_snapshot(
         return (merged, false);
     }
 
-    // 3. 其他情况（包含新周期、服务端真实下调或自愈覆盖旧 100% 占位）一律信任当前实时上报
+    // 3. 其他情况（新周期、服务端真实下调、超过保护窗的 100% 或自愈覆盖旧占位）一律信任实时上报
     let changed = (incoming.remaining_fraction - c.remaining_fraction).abs() > 1e-6
         || incoming.reset_time_ms != c.reset_time_ms;
     (incoming, changed)
 }
 
-fn cache_key(account_key: &str, bucket_id: &str) -> String {
-    let acct = account_key.trim().to_ascii_lowercase();
-    let acct_part = if acct.is_empty() { "default" } else { acct.as_str() };
-    format!("{}|{}", acct_part, bucket_id.to_ascii_lowercase())
+/// 检测 AGY 原地 /logout -> 切新号瞬间，新 email 夹带旧账号内存配额的串号残留：
+/// 若另一个不同账号在缓存中已拥有完全相同的 (reset_time_ms, remaining_fraction) 真实消耗记录，则判定为串号残留。
+fn is_cross_account_carryover(
+    store: &BTreeMap<String, StoredQuota>,
+    account_norm: &str,
+    bucket_id_lower: &str,
+    incoming: StoredQuota,
+    now_ms: u64,
+) -> bool {
+    if account_norm.is_empty() || incoming.reset_time_ms == 0 || incoming.remaining_fraction >= 0.999 {
+        return false;
+    }
+    let suffix = format!("|{}", bucket_id_lower);
+    for (k, other) in store {
+        if !k.ends_with(&suffix) {
+            continue;
+        }
+        let other_acct = &k[..k.len() - suffix.len()];
+        if other_acct.is_empty() || other_acct == "default" || other_acct == account_norm {
+            continue;
+        }
+        if other.reset_time_ms == 0 || other.remaining_fraction >= 0.999 {
+            continue;
+        }
+        if now_ms.saturating_sub(other.updated_at_ms) > CACHE_TTL_MS {
+            continue;
+        }
+        let same_reset = other.reset_time_ms.abs_diff(incoming.reset_time_ms) <= CROSS_ACCT_RESET_TOL_MS;
+        let same_frac = (other.remaining_fraction - incoming.remaining_fraction).abs() < 1e-4;
+        if same_reset && same_frac {
+            return true;
+        }
+    }
+    false
+}
+
+fn cache_key(account_norm: &str, bucket_id_lower: &str) -> String {
+    format!("{}|{}", account_norm, bucket_id_lower)
 }
 
 pub fn extract_quota_with_store(
@@ -318,6 +363,8 @@ pub fn extract_quota_with_store(
         return (None, false);
     }
 
+    let account_norm = account_key.trim().to_ascii_lowercase();
+    let can_sync_cache = !account_norm.is_empty();
     let group = classify_model_group(model_name);
     let mut best_5h: Option<(u8, QuotaBucket)> = None;
     let mut best_weekly: Option<(u8, QuotaBucket)> = None;
@@ -337,18 +384,39 @@ pub fn extract_quota_with_store(
             continue;
         };
 
-        // 先对所有有效桶完成跨窗口同步，让其他模型组也能保持最新
+        let bucket_lower = bucket_id.to_ascii_lowercase();
         let incoming = StoredQuota {
             remaining_fraction: frac.clamp(0.0, 1.0),
             reset_time_ms: resolve_reset_time_ms(val, now_ms),
             updated_at_ms: now_ms,
         };
-        let key = cache_key(account_key, bucket_id);
-        let (effective, changed) = merge_quota_snapshot(incoming, store.get(&key).copied(), now_ms);
-        if changed {
-            store.insert(key, effective);
-            store_dirty = true;
-        }
+
+        let effective = if can_sync_cache {
+            let key = cache_key(&account_norm, &bucket_lower);
+            let existing = store.get(&key).copied();
+            // 仅当新号尚无同周期缓存且收到了与另一账号完全一致的真实消耗指纹时，拦截串号残留
+            let own_cycle_matches = existing
+                .map(|e| e.reset_time_ms > 0 && e.reset_time_ms.abs_diff(incoming.reset_time_ms) <= RESET_JITTER_MS)
+                .unwrap_or(false);
+            if !own_cycle_matches
+                && is_cross_account_carryover(store, &account_norm, &bucket_lower, incoming, now_ms)
+            {
+                match existing.filter(|e| e.reset_time_ms == 0 || e.reset_time_ms > now_ms) {
+                    Some(prev) => prev,
+                    None => continue, // 等待 AGY 刷新出新号自己的真实配额
+                }
+            } else {
+                let (merged, changed) = merge_quota_snapshot(incoming, existing, now_ms);
+                if changed {
+                    store.insert(key, merged);
+                    store_dirty = true;
+                }
+                merged
+            }
+        } else {
+            // 未带 email（如 /logout 过渡态）绝不读写共享缓存
+            incoming
+        };
 
         let score = group_match_score(bucket_id, group);
         if score == 0 {

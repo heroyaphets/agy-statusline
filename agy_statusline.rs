@@ -226,8 +226,12 @@ fn main() {
         transcript_fb.as_ref().and_then(|fb| fb.last_completed_tps),
     );
 
-    // 仅在登录直连模式下提取 5 小时与周限剩余额度，网关与 API Key 模式不显示
-    let quota_summary = if matches!(route, RouteMode::Direct(_)) {
+    // 仅在登录直连模式（且非认证过渡态）提取 5 小时与周限剩余额度，网关与 API Key 模式不显示
+    let is_auth_transition = matches!(
+        agent_state.to_ascii_lowercase().as_str(),
+        "authenticating" | "initializing"
+    );
+    let quota_summary = if matches!(route, RouteMode::Direct(_)) && !is_auth_transition {
         extract_quota(p, &model_name, now_ms())
     } else {
         None
